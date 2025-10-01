@@ -1,34 +1,90 @@
-name: Setup Linux RDP + Tailscale
+import time
 
-on: [push]
+from rdpy.protocol.rdp import rdp
+from twisted.internet import reactor
 
-jobs:
-  setup-rdp:
-    runs-on: ubuntu-latest
-    
-    steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v3
-      
-    - name: Install required packages
-      run: |
-        sudo apt update
-        sudo apt install -y xfce4 xfce4-goodies xrdp curl
-        
-    - name: Install and Start xrdp
-      run: |
-        sudo systemctl enable xrdp
-        sudo systemctl start xrdp
-      
-    - name: Install Tailscale
-      run: |
-        curl -fsSL https://tailscale.com/install.sh | sh
-        sudo tailscale up --authkey ${{secrets.TAILSCALE_AUTH_KEY}} --accept-routes
-      
-    - name: Show Tailscale IP
-      run: tailscale ip -4
-      
-    # Optional: Output connection info aur instructions
-    - name: Print RDP connection info
-      run: |
-        echo "Connect using RDP client to $(tailscale ip -4):3389"
+class MyRDPFactory(rdp.ClientFactory):
+
+    def clientConnectionLost(self, connector, reason):
+        reactor.stop()
+
+    def clientConnectionFailed(self, connector, reason):
+        reactor.stop()
+
+    def buildObserver(self, controller, addr):
+        controller.setUsername('Administrator')
+        controller.setPassword('some-password')
+        controller.setSecurityLevel(rdp.SecurityLevel.RDP_LEVEL_RDP)
+        controller.setScreen(1024, 768)
+        controller.setPerformanceSession()
+
+        class MyObserver(rdp.RDPClientObserver):
+
+            def _send_string(self, text):
+                for c in text:
+                    for pressed in (True, False):
+                        reactor.callLater(0, self._controller.sendKeyEventUnicode, ord(unicode(c)), pressed)
+
+            def _send_keypress(self, scancode, extended=False):
+                for pressed in (True, False):
+                    reactor.callLater(0, self._controller.sendKeyEventScancode, scancode, pressed, extended)
+
+            def _send_combo(self, scancodes):
+                for pressed in (True, False):
+                    for code, extended in scancodes:
+                        reactor.callLater(0, self._controller.sendKeyEventScancode, code, pressed, extended)
+
+            def onReady(self):
+                pass
+
+            def onUpdate(self, destLeft, destTop, destRight, destBottom, width, height, bitsPerPixel, isCompress, data):
+                """
+                @summary: Notify bitmap update
+                @param destLeft: xmin position
+                @param destTop: ymin position
+                @param destRight: xmax position because RDP can send bitmap with padding
+                @param destBottom: ymax position because RDP can send bitmap with padding
+                @param width: width of bitmap
+                @param height: height of bitmap
+                @param bitsPerPixel: number of bit per pixel
+                @param isCompress: use RLE compression
+                @param data: bitmap data
+                """
+
+            def onSessionReady(self):
+                """
+                @summary: Windows session is ready
+                """
+
+                # self._controller.sendPointerEvent(5, 760, 1, True)
+
+                # Scancodes:
+                # * http://www.win.tue.nl/~aeb/linux/kbd/scancodes-10.html
+                # * https://msdn.microsoft.com/en-us/library/cc240584.aspx
+
+                # For extended keys, leave off the e0 and pass extended=True
+
+                # WIN + R
+                self._send_combo([(0x5b, True), (0x13, False)])
+
+                def type_stuff():
+                    self._send_string('echo "Testing..."\r\n')
+                    self._send_string('echo "123..."\r\n')
+
+                def start_cmd():
+                    self._send_string('cmd /K echo "It\'s alive!"')
+                    self._send_keypress(0x1c)
+
+                    reactor.callLater(1, type_stuff)
+
+                reactor.callLater(1, start_cmd)
+
+            def onClose(self):
+                """
+                @summary: Call when stack is close
+                """
+
+        return MyObserver(controller)
+
+reactor.connectTCP('some-ip', 3389, MyRDPFactory())
+reactor.run()
